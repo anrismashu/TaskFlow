@@ -1,0 +1,14 @@
+{
+  "name": "taskflow",
+  "private": true,
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "dev": "pnpm --parallel --filter @taskflow/api --filter @taskflow/web dev",
+    "build": "pnpm -r build",
+    "lint": "pnpm -r lint",
+    "test": "pnpm --filter @taskflow/api test",
+    "db:generate": "pnpm --filter @taskflow/api exec prisma generate",
+    "db:migrate": "pnpm --filter @taskflow/api exec prisma migrate dev",
+    "db:push": "pnpm --filter @taskflow/api exec prisma db push"
+  }
+}
