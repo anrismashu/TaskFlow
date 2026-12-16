@@ -12,22 +12,30 @@ import express, {
 import { createServer } from "node:http";
 import jwt from "jsonwebtoken";
 import { parse as parseCookie } from "cookie";
-import { Prisma, PrismaClient, BoardRole } from "@prisma/client";
+import { BoardRole, CardPriority, Prisma, PrismaClient } from "@prisma/client";
 import { Server } from "socket.io";
 import { ZodError, z } from "zod";
 
 const db = new PrismaClient();
 
-const env = z.object({
-  DATABASE_URL: z.string().min(1),
-  JWT_SECRET: z.string().min(32),
-  CLIENT_ORIGIN: z.string().url().default("http://localhost:5173"),
-  PORT: z.coerce.number().default(4000),
-  NODE_ENV: z.enum(["development", "test", "production"]).default("development")
-}).parse(process.env);
+const env = z
+  .object({
+    DATABASE_URL: z.string().min(1),
+    JWT_SECRET: z.string().min(32),
+    CLIENT_ORIGIN: z.string().url().default("http://localhost:5173"),
+    PORT: z.coerce.number().default(4000),
+    NODE_ENV: z.enum(["development", "test", "production"]).default("development")
+  })
+  .parse(process.env);
 
 const TOKEN_COOKIE = "taskflow_token";
 const EDIT_ROLES: BoardRole[] = [BoardRole.OWNER, BoardRole.EDITOR];
+
+type PublicUser = {
+  id: string;
+  email: string;
+  displayName: string;
+};
 
 declare global {
   namespace Express {
@@ -106,10 +114,11 @@ function errorHandler(
 }
 
 function authCookieOptions() {
+  const isProd = env.NODE_ENV === "production";
   return {
     httpOnly: true,
-    sameSite: "lax" as const,
-    secure: env.NODE_ENV === "production",
+    sameSite: (isProd ? "none" : "lax") as "none" | "lax",
+    secure: isProd,
     maxAge: 7 * 24 * 60 * 60 * 1000,
     path: "/"
   };
@@ -170,6 +179,7 @@ const userSelect = {
 } as const;
 
 const cardInclude = {
+  assignee: { select: userSelect },
   comments: {
     orderBy: { createdAt: "asc" as const },
     include: { user: { select: userSelect } }
@@ -178,6 +188,7 @@ const cardInclude = {
 
 const boardInclude = {
   members: {
+    orderBy: { joinedAt: "asc" as const },
     include: { user: { select: userSelect } }
   },
   columns: {
@@ -190,11 +201,25 @@ const boardInclude = {
     }
   },
   activity: {
-    take: 30,
+    take: 40,
     orderBy: { createdAt: "desc" as const },
     include: { actor: { select: userSelect } }
   }
 };
+
+const dueDateSchema = z
+  .union([
+    z.string().datetime(),
+    z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    z.literal(""),
+    z.null()
+  ])
+  .optional()
+  .transform((value) => {
+    if (value === undefined) return undefined;
+    if (value === null || value === "") return null;
+    return value.length === 10 ? new Date(`${value}T12:00:00.000Z`) : new Date(value);
+  });
 
 function room(boardId: string) {
   return `board:${boardId}`;
@@ -221,6 +246,183 @@ async function createActivity(
     data: { boardId, actorId, type, message },
     include: { actor: { select: userSelect } }
   });
+}
+
+async function ensureDemoWorkspace() {
+  const demoSpecs = [
+    { email: "owner@taskflow.demo", displayName: "Aarav Sharma", role: BoardRole.OWNER },
+    { email: "editor@taskflow.demo", displayName: "Maya Patel", role: BoardRole.EDITOR },
+    { email: "viewer@taskflow.demo", displayName: "Rohan Verma", role: BoardRole.VIEWER }
+  ] as const;
+
+  let cachedHash: string | null = null;
+  const usersByRole = new Map<BoardRole, PublicUser>();
+
+  for (const spec of demoSpecs) {
+    let user = await db.user.findUnique({
+      where: { email: spec.email },
+      select: userSelect
+    });
+
+    if (!user) {
+      cachedHash ??= await bcrypt.hash("demo-password-123", 10);
+      user = await db.user.create({
+        data: {
+          email: spec.email,
+          displayName: spec.displayName,
+          passwordHash: cachedHash
+        },
+        select: userSelect
+      });
+    }
+
+    usersByRole.set(spec.role, user);
+  }
+
+  const owner = usersByRole.get(BoardRole.OWNER)!;
+  const editor = usersByRole.get(BoardRole.EDITOR)!;
+  const viewer = usersByRole.get(BoardRole.VIEWER)!;
+
+  const existingBoard = await db.board.findFirst({
+    where: { ownerId: owner.id, title: "Product Launch Sprint" }
+  });
+
+  if (!existingBoard) {
+    const daysFromNow = (days: number) =>
+      new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+
+    const board = await db.board.create({
+      data: {
+        title: "Product Launch Sprint",
+        ownerId: owner.id,
+        members: {
+          create: [
+            { userId: owner.id, role: BoardRole.OWNER },
+            { userId: editor.id, role: BoardRole.EDITOR },
+            { userId: viewer.id, role: BoardRole.VIEWER }
+          ]
+        },
+        columns: {
+          create: [
+            { name: "To do", position: 1000 },
+            { name: "In progress", position: 2000 },
+            { name: "Done", position: 3000 }
+          ]
+        }
+      },
+      include: { columns: { orderBy: { position: "asc" } } }
+    });
+
+    const [todoCol, inProgressCol, doneCol] = board.columns;
+
+    const card1 = await db.card.create({
+      data: {
+        boardId: board.id,
+        columnId: todoCol.id,
+        title: "Add Redis adapter for horizontal WebSocket scaling",
+        description:
+          "Use @socket.io/redis-adapter so multiple API instances share board rooms and presence state.",
+        priority: CardPriority.HIGH,
+        dueDate: daysFromNow(2),
+        assigneeId: owner.id,
+        position: 1000,
+        createdById: owner.id
+      }
+    });
+
+    await db.card.create({
+      data: {
+        boardId: board.id,
+        columnId: todoCol.id,
+        title: "Write Playwright E2E test for drag-and-drop rollback",
+        description:
+          "Simulate a 403 server rejection and assert that the optimistic card move reverts cleanly.",
+        priority: CardPriority.MEDIUM,
+        dueDate: daysFromNow(5),
+        assigneeId: editor.id,
+        position: 2000,
+        createdById: owner.id
+      }
+    });
+
+    const card3 = await db.card.create({
+      data: {
+        boardId: board.id,
+        columnId: inProgressCol.id,
+        title: "Implement live board presence & reconnect sync",
+        description:
+          "Track active socket members per board room and reconcile board state on reconnect.",
+        priority: CardPriority.HIGH,
+        dueDate: daysFromNow(1),
+        assigneeId: editor.id,
+        position: 1000,
+        createdById: editor.id
+      }
+    });
+
+    await db.card.create({
+      data: {
+        boardId: board.id,
+        columnId: inProgressCol.id,
+        title: "Refine mobile responsive card detail drawer",
+        description: "Ensure card editing and comments stay smooth on narrow screens.",
+        priority: CardPriority.LOW,
+        dueDate: daysFromNow(7),
+        assigneeId: owner.id,
+        position: 2000,
+        createdById: owner.id
+      }
+    });
+
+    await db.card.create({
+      data: {
+        boardId: board.id,
+        columnId: doneCol.id,
+        title: "Enforce SERIALIZABLE card move transactions",
+        description:
+          "Prevent concurrent moves from leaving duplicate positions using fractional indexing + version guards.",
+        priority: CardPriority.HIGH,
+        dueDate: daysFromNow(-1),
+        assigneeId: owner.id,
+        position: 1000,
+        createdById: owner.id
+      }
+    });
+
+    await db.comment.createMany({
+      data: [
+        {
+          cardId: card3.id,
+          userId: owner.id,
+          body: "Tested disconnecting Wi-Fi and rejoining — state reconciled immediately."
+        },
+        {
+          cardId: card1.id,
+          userId: editor.id,
+          body: "Upstash free tier looks great for the pub/sub channels."
+        }
+      ]
+    });
+
+    await db.activity.createMany({
+      data: [
+        {
+          boardId: board.id,
+          actorId: owner.id,
+          type: "CARD_MOVED",
+          message: 'moved "Enforce SERIALIZABLE card move transactions" to Done'
+        },
+        {
+          boardId: board.id,
+          actorId: editor.id,
+          type: "CARD_MOVED",
+          message: 'moved "Implement live board presence & reconnect sync" to In progress'
+        }
+      ]
+    });
+  }
+
+  return { owner, editor, viewer };
 }
 
 const moveSchema = z.object({
@@ -364,6 +566,7 @@ async function moveCard(input: z.infer<typeof moveSchema>, actorId: string) {
 
 export function createApp() {
   const app = express();
+  app.set("trust proxy", 1);
 
   app.use(
     cors({
@@ -375,6 +578,23 @@ export function createApp() {
   app.use(cookieParser());
 
   app.get("/health", (_req, res) => res.json({ ok: true }));
+
+  app.post(
+    "/api/auth/demo",
+    asyncRoute(async (req, res) => {
+      const input = z
+        .object({
+          role: z.enum(["owner", "editor", "viewer"]).default("owner")
+        })
+        .parse(req.body ?? {});
+
+      const demo = await ensureDemoWorkspace();
+      const user = demo[input.role];
+
+      res.cookie(TOKEN_COOKIE, signToken(user.id), authCookieOptions());
+      res.json({ user });
+    })
+  );
 
   app.post(
     "/api/auth/signup",
@@ -434,7 +654,8 @@ export function createApp() {
   );
 
   app.post("/api/auth/logout", (_req, res) => {
-    res.clearCookie(TOKEN_COOKIE, { path: "/" });
+    const { maxAge: _maxAge, ...clearOpts } = authCookieOptions();
+    res.clearCookie(TOKEN_COOKIE, clearOpts);
     res.status(204).send();
   });
 
@@ -472,7 +693,12 @@ export function createApp() {
     "/api/boards",
     requireAuth,
     asyncRoute(async (req, res) => {
-      const input = z.object({ title: z.string().trim().min(2).max(100) }).parse(req.body);
+      const input = z
+        .object({
+          title: z.string().trim().min(2).max(100),
+          withStarterCards: z.boolean().optional().default(false)
+        })
+        .parse(req.body);
 
       const board = await db.board.create({
         data: {
@@ -488,8 +714,43 @@ export function createApp() {
               { name: "Done", position: 3000 }
             ]
           }
-        }
+        },
+        include: { columns: { orderBy: { position: "asc" } } }
       });
+
+      if (input.withStarterCards && board.columns.length >= 3) {
+        const [todo, inProgress, done] = board.columns;
+        await db.card.createMany({
+          data: [
+            {
+              boardId: board.id,
+              columnId: todo.id,
+              title: "Define sprint scope and acceptance criteria",
+              priority: CardPriority.HIGH,
+              assigneeId: req.user!.id,
+              position: 1000,
+              createdById: req.user!.id
+            },
+            {
+              boardId: board.id,
+              columnId: inProgress.id,
+              title: "Invite teammates and assign roles",
+              priority: CardPriority.MEDIUM,
+              assigneeId: req.user!.id,
+              position: 1000,
+              createdById: req.user!.id
+            },
+            {
+              boardId: board.id,
+              columnId: done.id,
+              title: "Workspace created",
+              priority: CardPriority.LOW,
+              position: 1000,
+              createdById: req.user!.id
+            }
+          ]
+        });
+      }
 
       res.status(201).json({ board });
     })
@@ -525,25 +786,129 @@ export function createApp() {
         })
         .parse(req.body);
 
+      const board = await db.board.findUnique({
+        where: { id: req.params.boardId },
+        select: { ownerId: true }
+      });
+
+      if (!board) throw new AppError(404, "BOARD_NOT_FOUND", "Board not found.");
+
       const user = await db.user.findUnique({ where: { email: input.email } });
       if (!user) {
-        throw new AppError(404, "USER_NOT_FOUND", "That person must create an account first.");
+        throw new AppError(
+          404,
+          "USER_NOT_FOUND",
+          "That person must create an account first."
+        );
       }
 
-      const member = await db.boardMember.upsert({
+      if (user.id === board.ownerId) {
+        throw new AppError(400, "CANNOT_MODIFY_OWNER", "The board owner role cannot be changed.");
+      }
+
+      const result = await db.$transaction(async (tx) => {
+        const member = await tx.boardMember.upsert({
+          where: {
+            boardId_userId: { boardId: req.params.boardId, userId: user.id }
+          },
+          create: {
+            boardId: req.params.boardId,
+            userId: user.id,
+            role: input.role
+          },
+          update: { role: input.role },
+          include: { user: { select: userSelect } }
+        });
+
+        const members = await tx.boardMember.findMany({
+          where: { boardId: req.params.boardId },
+          orderBy: { joinedAt: "asc" },
+          include: { user: { select: userSelect } }
+        });
+
+        const activity = await createActivity(
+          tx,
+          req.params.boardId,
+          req.user!.id,
+          "MEMBER_UPDATED",
+          `set ${user.displayName} as ${input.role.toLowerCase()}`
+        );
+
+        return { member, members, activity };
+      });
+
+      publish(req, req.params.boardId, "board:members-updated", {
+        boardId: req.params.boardId,
+        members: result.members,
+        activity: result.activity
+      });
+      res.json(result);
+    })
+  );
+
+  app.delete(
+    "/api/boards/:boardId/members/:userId",
+    requireAuth,
+    asyncRoute(async (req, res) => {
+      const membership = await requireBoardMember(req.params.boardId, req.user!.id);
+      requireRole(membership.role, [BoardRole.OWNER]);
+
+      const board = await db.board.findUnique({
+        where: { id: req.params.boardId },
+        select: { ownerId: true }
+      });
+
+      if (!board) throw new AppError(404, "BOARD_NOT_FOUND", "Board not found.");
+      if (req.params.userId === board.ownerId) {
+        throw new AppError(400, "CANNOT_REMOVE_OWNER", "You cannot remove the board owner.");
+      }
+
+      const target = await db.boardMember.findUnique({
         where: {
-          boardId_userId: { boardId: req.params.boardId, userId: user.id }
+          boardId_userId: { boardId: req.params.boardId, userId: req.params.userId }
         },
-        create: {
-          boardId: req.params.boardId,
-          userId: user.id,
-          role: input.role
-        },
-        update: { role: input.role },
         include: { user: { select: userSelect } }
       });
 
-      res.json({ member });
+      if (!target) {
+        throw new AppError(404, "MEMBER_NOT_FOUND", "Member not found on this board.");
+      }
+
+      const result = await db.$transaction(async (tx) => {
+        await tx.boardMember.delete({
+          where: {
+            boardId_userId: { boardId: req.params.boardId, userId: req.params.userId }
+          }
+        });
+
+        await tx.card.updateMany({
+          where: { boardId: req.params.boardId, assigneeId: req.params.userId },
+          data: { assigneeId: null }
+        });
+
+        const members = await tx.boardMember.findMany({
+          where: { boardId: req.params.boardId },
+          orderBy: { joinedAt: "asc" },
+          include: { user: { select: userSelect } }
+        });
+
+        const activity = await createActivity(
+          tx,
+          req.params.boardId,
+          req.user!.id,
+          "MEMBER_REMOVED",
+          `removed ${target.user.displayName} from the board`
+        );
+
+        return { members, activity };
+      });
+
+      publish(req, req.params.boardId, "board:members-updated", {
+        boardId: req.params.boardId,
+        members: result.members,
+        activity: result.activity
+      });
+      res.json(result);
     })
   );
 
@@ -588,7 +953,10 @@ export function createApp() {
       const input = z
         .object({
           title: z.string().trim().min(1).max(140),
-          description: z.string().max(10000).optional()
+          description: z.string().max(10000).optional(),
+          priority: z.nativeEnum(CardPriority).optional().default(CardPriority.MEDIUM),
+          dueDate: dueDateSchema,
+          assigneeId: z.string().cuid().nullable().optional()
         })
         .parse(req.body);
 
@@ -597,6 +965,17 @@ export function createApp() {
       });
 
       if (!column) throw new AppError(404, "COLUMN_NOT_FOUND", "Column not found.");
+
+      if (input.assigneeId) {
+        const assigneeMember = await db.boardMember.findUnique({
+          where: {
+            boardId_userId: { boardId: req.params.boardId, userId: input.assigneeId }
+          }
+        });
+        if (!assigneeMember) {
+          throw new AppError(400, "INVALID_ASSIGNEE", "Assignee must be a member of this board.");
+        }
+      }
 
       const last = await db.card.findFirst({
         where: { boardId: req.params.boardId, columnId: column.id },
@@ -610,6 +989,9 @@ export function createApp() {
             columnId: column.id,
             title: input.title,
             description: input.description,
+            priority: input.priority,
+            dueDate: input.dueDate ?? null,
+            assigneeId: input.assigneeId ?? null,
             position: (last?.position ?? 0) + 1000,
             createdById: req.user!.id
           },
@@ -643,9 +1025,20 @@ export function createApp() {
       const input = z
         .object({
           title: z.string().trim().min(1).max(140).optional(),
-          description: z.string().max(10000).nullable().optional()
+          description: z.string().max(10000).nullable().optional(),
+          priority: z.nativeEnum(CardPriority).optional(),
+          dueDate: dueDateSchema,
+          assigneeId: z.string().cuid().nullable().optional()
         })
-        .refine((value) => value.title !== undefined || value.description !== undefined)
+        .refine(
+          (value) =>
+            value.title !== undefined ||
+            value.description !== undefined ||
+            value.priority !== undefined ||
+            value.dueDate !== undefined ||
+            value.assigneeId !== undefined,
+          { message: "Provide at least one field to update." }
+        )
         .parse(req.body);
 
       const existing = await db.card.findFirst({
@@ -654,11 +1047,26 @@ export function createApp() {
 
       if (!existing) throw new AppError(404, "CARD_NOT_FOUND", "Card not found.");
 
+      if (input.assigneeId) {
+        const assigneeMember = await db.boardMember.findUnique({
+          where: {
+            boardId_userId: { boardId: req.params.boardId, userId: input.assigneeId }
+          }
+        });
+        if (!assigneeMember) {
+          throw new AppError(400, "INVALID_ASSIGNEE", "Assignee must be a member of this board.");
+        }
+      }
+
       const result = await db.$transaction(async (tx) => {
         const card = await tx.card.update({
           where: { id: existing.id },
           data: {
-            ...input,
+            ...(input.title !== undefined ? { title: input.title } : {}),
+            ...(input.description !== undefined ? { description: input.description } : {}),
+            ...(input.priority !== undefined ? { priority: input.priority } : {}),
+            ...(input.dueDate !== undefined ? { dueDate: input.dueDate } : {}),
+            ...(input.assigneeId !== undefined ? { assigneeId: input.assigneeId } : {}),
             version: { increment: 1 }
           },
           include: cardInclude
@@ -676,6 +1084,39 @@ export function createApp() {
       });
 
       publish(req, req.params.boardId, "card:updated", result);
+      publish(req, req.params.boardId, "activity:created", result.activity);
+      res.json(result);
+    })
+  );
+
+  app.delete(
+    "/api/boards/:boardId/cards/:cardId",
+    requireAuth,
+    asyncRoute(async (req, res) => {
+      const membership = await requireBoardMember(req.params.boardId, req.user!.id);
+      requireRole(membership.role, EDIT_ROLES);
+
+      const existing = await db.card.findFirst({
+        where: { id: req.params.cardId, boardId: req.params.boardId }
+      });
+
+      if (!existing) throw new AppError(404, "CARD_NOT_FOUND", "Card not found.");
+
+      const result = await db.$transaction(async (tx) => {
+        await tx.card.delete({ where: { id: existing.id } });
+
+        const activity = await createActivity(
+          tx,
+          req.params.boardId,
+          req.user!.id,
+          "CARD_DELETED",
+          `deleted "${existing.title}"`
+        );
+
+        return { cardId: existing.id, activity };
+      });
+
+      publish(req, req.params.boardId, "card:deleted", result);
       publish(req, req.params.boardId, "activity:created", result.activity);
       res.json(result);
     })
@@ -754,22 +1195,88 @@ export function createApp() {
 }
 
 function setupSockets(io: Server) {
-  io.use((socket, next) => {
-    const cookies = parseCookie(socket.handshake.headers.cookie ?? "");
-    const userId = readUserId(cookies[TOKEN_COOKIE]);
+  const boardPresence = new Map<
+    string,
+    Map<string, { user: PublicUser; sockets: Set<string> }>
+  >();
 
-    if (!userId) return next(new Error("UNAUTHENTICATED"));
+  function emitPresence(boardId: string) {
+    const membersMap = boardPresence.get(boardId);
+    const users = membersMap
+      ? Array.from(membersMap.values()).map((entry) => entry.user)
+      : [];
+    io.to(room(boardId)).emit("presence:updated", { boardId, users });
+  }
 
-    socket.data.userId = userId;
-    next();
+  function addPresence(boardId: string, user: PublicUser, socketId: string) {
+    let membersMap = boardPresence.get(boardId);
+    if (!membersMap) {
+      membersMap = new Map();
+      boardPresence.set(boardId, membersMap);
+    }
+
+    const existing = membersMap.get(user.id);
+    if (existing) {
+      existing.sockets.add(socketId);
+    } else {
+      membersMap.set(user.id, { user, sockets: new Set([socketId]) });
+    }
+
+    emitPresence(boardId);
+  }
+
+  function removePresence(boardId: string, userId: string, socketId: string) {
+    const membersMap = boardPresence.get(boardId);
+    if (!membersMap) return;
+
+    const existing = membersMap.get(userId);
+    if (!existing) return;
+
+    existing.sockets.delete(socketId);
+    if (existing.sockets.size === 0) {
+      membersMap.delete(userId);
+    }
+    if (membersMap.size === 0) {
+      boardPresence.delete(boardId);
+    }
+
+    emitPresence(boardId);
+  }
+
+  io.use(async (socket, next) => {
+    try {
+      const cookies = parseCookie(socket.handshake.headers.cookie ?? "");
+      const userId = readUserId(cookies[TOKEN_COOKIE]);
+
+      if (!userId) return next(new Error("UNAUTHENTICATED"));
+
+      const user = await db.user.findUnique({
+        where: { id: userId },
+        select: userSelect
+      });
+
+      if (!user) return next(new Error("UNAUTHENTICATED"));
+
+      socket.data.userId = user.id;
+      socket.data.user = user;
+      socket.data.boards = new Set<string>();
+      next();
+    } catch {
+      next(new Error("UNAUTHENTICATED"));
+    }
   });
 
   io.on("connection", (socket) => {
+    const user = socket.data.user as PublicUser;
+    const joinedBoards = socket.data.boards as Set<string>;
+
     socket.on("board:join", async (payload, ack = () => undefined) => {
       try {
         const { boardId } = z.object({ boardId: z.string().cuid() }).parse(payload);
-        await requireBoardMember(boardId, socket.data.userId);
+        await requireBoardMember(boardId, user.id);
         socket.join(room(boardId));
+        joinedBoards.add(boardId);
+        addPresence(boardId, user, socket.id);
         ack({ ok: true });
       } catch (error) {
         const mapped = errorBody(error);
@@ -780,17 +1287,20 @@ function setupSockets(io: Server) {
     socket.on("board:leave", (payload) => {
       const parsed = z.object({ boardId: z.string().cuid() }).safeParse(payload);
       if (parsed.success) {
-        socket.leave(room(parsed.data.boardId));
+        const { boardId } = parsed.data;
+        socket.leave(room(boardId));
+        joinedBoards.delete(boardId);
+        removePresence(boardId, user.id, socket.id);
       }
     });
 
     socket.on("card:move", async (payload, ack = () => undefined) => {
       try {
         const input = moveSchema.parse(payload);
-        const membership = await requireBoardMember(input.boardId, socket.data.userId);
+        const membership = await requireBoardMember(input.boardId, user.id);
         requireRole(membership.role, EDIT_ROLES);
 
-        const result = await moveCard(input, socket.data.userId);
+        const result = await moveCard(input, user.id);
 
         io.to(room(input.boardId)).emit("card:moved", result);
         io.to(room(input.boardId)).emit("activity:created", result.activity);
@@ -799,6 +1309,13 @@ function setupSockets(io: Server) {
         const mapped = errorBody(error);
         ack({ ok: false, ...mapped.body });
       }
+    });
+
+    socket.on("disconnect", () => {
+      for (const boardId of joinedBoards) {
+        removePresence(boardId, user.id, socket.id);
+      }
+      joinedBoards.clear();
     });
   });
 }

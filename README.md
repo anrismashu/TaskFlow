@@ -58,3 +58,44 @@ A full-stack TypeScript Kanban MVP with cookie-based JWT auth, board roles (`OWN
 3. In User A's window, create a board and click **Share**, entering User B's email as `EDITOR`.
 4. Open the board in both windows and drag a card across columns — watch it move instantly in the other window with a new Activity entry.
 5. Re-share User B as `VIEWER` (using the **Share** button as Owner) and refresh User B's view to verify read-only enforcement on both UI and server/socket layers.
+# TaskFlow — Real-Time Collaborative Kanban Board
+
+A full-stack TypeScript collaborative Kanban application built with **React, Express, Socket.IO, Prisma, and PostgreSQL**. Designed to demonstrate production-grade real-time synchronization, conflict-safe card ordering, optimistic UI with rollback, and dual-layer role-based access control.
+
+## Key Engineering Highlights
+
+- **Real-Time Sync & Live Presence (Socket.IO):** Card creates, moves, edits, deletions, comments, role changes, and online board viewers sync instantaneously across connected clients, with automatic room re-join and full state reconciliation on reconnect.
+- **Conflict-Safe Ordering:** Card moves execute inside PostgreSQL `SERIALIZABLE` transactions with automatic retry (`P2034`), fractional position indexing (with on-demand rebalancing), and monotonic per-card `version` numbers so stale broadcasts never overwrite newer state.
+- **Optimistic UI with Rollback:** Dragging a card updates the board immediately on the client and automatically rolls back + refetches authoritative server state if the API rejects the move.
+- **Dual-Layer RBAC (`OWNER`, `EDITOR`, `VIEWER`):** Board membership and roles are enforced independently on both REST endpoints and Socket.IO event handlers—UI controls are strictly convenience.
+- **Clean Validation & Testing:** Strict Zod input validation, consistent structured JSON error responses, cursor-paginated activity logs, Vitest + Supertest integration tests, and GitHub Actions CI with a PostgreSQL service container.
+
+## Tech Stack
+
+| Layer | Technologies |
+| --- | --- |
+| **Frontend** | React 18, TypeScript, Vite, `@dnd-kit/core`, `socket.io-client` |
+| **Backend** | Node.js, Express, TypeScript, Socket.IO, Zod, JWT (`httpOnly` cookies), bcryptjs |
+| **Database** | PostgreSQL, Prisma ORM |
+| **Testing & CI** | Vitest, Supertest, GitHub Actions |
+
+## Quick Start (Local Development)
+
+### Prerequisites
+- Node.js 20+ (Node 22 recommended)
+- `pnpm` (`npm install -g pnpm@9.15.0`)
+- PostgreSQL (local PostgreSQL, Docker, or Neon)
+
+### Setup & Run
+```powershell
+# 1. Install workspace dependencies
+pnpm install
+
+# 2. Configure apps/api/.env and apps/web/.env (see .env.example files)
+
+# 3. Generate Prisma Client and apply migrations
+pnpm db:generate
+pnpm db:migrate
+
+# 4. Run API (http://localhost:4000) and Web (http://localhost:5173)
+pnpm dev
